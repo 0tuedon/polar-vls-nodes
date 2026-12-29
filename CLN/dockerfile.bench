@@ -1,0 +1,92 @@
+# syntax=docker/dockerfile:1
+#
+# FOR BENCHMARKING VLS AND CLN
+#
+# CLN + VLS image for Polar, used as the "vls" node in the benchmark.
+#   - vlsd starts automatically inside the container (do not run it separately)
+#   - info-level logging, enforcing policy (VLS_PERMISSIVE is never set)
+#   - VLS_DEVELOPER and VLSD_EXTRA_ARGS are workarounds needed with CLN 26.x,
+#     see the comments next to each one below
+#
+# Build from the root of the VLS repo (it is the build context):
+#   docker build -f ~/Documents/Github/polar-vls-nodes/CLN/dockerfile.bench \
+#     --build-arg BASE_IMAGE=polar/clightning:26.12.1 \
+#     --build-arg VLS_DEVELOPER=1 \
+#     --build-arg VLSD_EXTRA_ARGS="--policy-filter policy-sweep-fee-range:warn" \
+#     -t vls-polar-bench:latest -t vls-polar-bench:26.12.1-dev-sweepwarn .
+#
+# Use the SAME BASE_IMAGE for the plain CLN nodes in the benchmark so the only
+# difference between the nodes is VLS.
+#
+# In Polar: add a custom Core Lightning node with this image and append to its
+# command:
+#   --subdaemon=hsmd:remote_hsmd_socket
+
+ARG BASE_IMAGE=polar/clightning:26.12.1
+
+FROM rust:1-bookworm AS build
+# VLS_DEVELOPER=1 builds VLS with the `developer` feature. This is needed when
+# CLN runs with --developer (required for --dev-force-features=-63, because VLS
+# does not support splicing yet): CLN then sends HsmdDevPreinit2 (message 99)
+# at startup, and a non-developer VLS rejects it with UnknownMessageType(99).
+# Normal signing and policy checks are unchanged.
+ARG VLS_DEVELOPER=0
+RUN apt-get update && apt-get install -y protobuf-compiler
+COPY . /src
+WORKDIR /src
+RUN if [ "$VLS_DEVELOPER" = "1" ]; then \
+      PROXY_FEATURES="--features developer"; \
+      VLSD_FEATURES="--features vls-protocol/developer,vls-protocol-signer/developer"; \
+    fi \
+ && cargo build --release -p vls-proxy --bin remote_hsmd_socket $PROXY_FEATURES \
+ && cargo build --release -p vlsd --bin vlsd $VLSD_FEATURES
+
+FROM ${BASE_IMAGE}
+ARG CLN_LIBEXEC=/usr/local/libexec/c-lightning
+COPY --from=build /src/target/release/vlsd /usr/local/bin/vlsd
+COPY --from=build /src/target/release/remote_hsmd_socket ${CLN_LIBEXEC}/remote_hsmd_socket.bin
+
+# small wrapper so the proxy reports the same version as lightningd
+RUN printf '#!/bin/sh\nexport VLS_CLN_VERSION=$(lightningd --version)\nexec %s/remote_hsmd_socket.bin "$@"\n' ${CLN_LIBEXEC} > ${CLN_LIBEXEC}/remote_hsmd_socket \
+ && chmod +x ${CLN_LIBEXEC}/remote_hsmd_socket
+
+# Starts vlsd in the background, then hands over to Polar's normal entrypoint.
+# vlsd keeps retrying until remote_hsmd_socket is listening, so start order
+# does not matter. Its state lives in the node's data volume so a restart
+# keeps the same keys.
+COPY --chmod=755 <<'EOF' /vls-entrypoint.sh
+#!/bin/sh
+set -e
+VLSD_DATA=/home/clightning/.lightning/vlsd
+(
+  # wait for Polar's entrypoint to create the clightning user
+  until id clightning >/dev/null 2>&1; do sleep 0.5; done
+  mkdir -p "$VLSD_DATA" && chown clightning:clightning "$VLSD_DATA"
+  exec gosu clightning vlsd \
+    --network "$VLS_NETWORK" \
+    --connect "http://127.0.0.1:$VLS_PORT" \
+    --datadir "$VLSD_DATA" \
+    --log-level "$VLSD_LOG_LEVEL" \
+    $VLSD_EXTRA_ARGS \
+    >> "$VLSD_DATA/console.log" 2>&1
+) &
+exec /entrypoint.sh "$@"
+EOF
+
+# Extra flags passed to vlsd, e.g. policy filters. Keep empty unless a
+# workaround is needed, and record any value used in the benchmark report.
+# CLN 26.12 asks VLS to sign penalty txs on every channel update; VLS
+# overestimates their weight (issue #522) and rejects the min-feerate fee, so
+# the benchmark build uses:
+#   --build-arg VLSD_EXTRA_ARGS="--policy-filter policy-sweep-fee-range:warn"
+ARG VLSD_EXTRA_ARGS=""
+ENV VLSD_EXTRA_ARGS=${VLSD_EXTRA_ARGS}
+
+ENV VLS_BIND=127.0.0.1 \
+    VLS_PORT=7701 \
+    VLS_NETWORK=regtest \
+    VLSD_LOG_LEVEL=info \
+    RUST_LOG=info \
+    BITCOIND_RPC_URL=http://polaruser:polarpass@backend1:18443
+
+ENTRYPOINT ["/vls-entrypoint.sh"]

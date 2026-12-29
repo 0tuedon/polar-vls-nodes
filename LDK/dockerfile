@@ -1,0 +1,98 @@
+# syntax=docker/dockerfile:1
+#
+# LDK + VLS image for Polar.
+#   - the LDK node is lnrod (from the VLS repo), controlled with `lnrcli`
+#   - vlsd starts automatically inside the container and is enforcing
+#
+# Build from the root of the VLS repo (it is the build context), with this repo
+# cloned next to it:
+#   docker build -f ../polar-vls-nodes/LDK/dockerfile -t vls-polar-ldk .
+#
+# The image contains whatever is checked out, so to test a change build from
+# that branch and give it its own tag (-t vls-polar-ldk:my-branch).
+#
+# In Polar: add this as a custom *Core Lightning* node. Polar has no LDK node
+# type, so it will show the node as errored (it polls CLN's REST API), but the
+# container runs. The CLN flags Polar passes are ignored, except:
+#   --signer=test         plain LDK without VLS (default: vls-grpc)
+#   --vlsd-arg=<flag>     extra vlsd flag, repeatable
+#   --lnrod-arg=<flag>    extra lnrod flag, repeatable
+# See README.md for examples.
+
+FROM rust:1-bookworm AS build
+ARG CARGO_BUILD_JOBS=8
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+RUN apt-get update && apt-get install -y protobuf-compiler
+COPY . /src
+WORKDIR /src
+# lnrod always uses the developer protocol messages, so vlsd needs them too
+RUN cargo build --release --locked -p vlsd --bin vlsd --features vls-protocol/developer,vls-protocol-signer/developer
+RUN cd lnrod && cargo build --release --locked --bins
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gosu jq \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/vlsd /usr/local/bin/vlsd
+COPY --from=build /src/lnrod/target/release/lnrod /usr/local/bin/lnrod
+COPY --from=build /src/lnrod/target/release/lnrcli /usr/local/bin/lnrcli
+
+COPY --chmod=755 <<'SCRIPT' /entrypoint.sh
+#!/bin/sh
+set -e
+SIGNER=vls-grpc
+LNROD_EXTRA_ARGS=
+for arg in "$@"; do
+  case "$arg" in
+    --signer=*) SIGNER=${arg#--signer=} ;;
+    --vlsd-arg=*) VLSD_EXTRA_ARGS="$VLSD_EXTRA_ARGS ${arg#--vlsd-arg=}" ;;
+    --lnrod-arg=*) LNROD_EXTRA_ARGS="$LNROD_EXTRA_ARGS ${arg#--lnrod-arg=}" ;;
+  esac
+done
+
+# Polar opens its terminal and mounts the data volume for this user
+if ! id clightning >/dev/null 2>&1; then
+  groupadd -f -g "${GROUPID:-1000}" clightning
+  useradd -u "${USERID:-1000}" -g "${GROUPID:-1000}" -d /home/clightning -s /bin/bash clightning
+fi
+DATA=/home/clightning/.lightning
+mkdir -p "$DATA/lnrod" "$DATA/vlsd"
+chown clightning /home/clightning "$DATA" "$DATA/lnrod" "$DATA/vlsd"
+
+# lnrod needs bitcoind's wallet and exits if it is not loaded yet
+until curl -sf -d '{"method":"getwalletinfo","params":[]}' "$BITCOIND_RPC_URL" >/dev/null; do
+  echo "waiting for bitcoind and its wallet"
+  sleep 1
+done
+
+if [ "$SIGNER" = vls-grpc ]; then
+  # vlsd retries until lnrod is listening, so start order does not matter
+  gosu clightning vlsd \
+    --network=regtest \
+    --connect "http://127.0.0.1:$VLS_PORT" \
+    --datadir "$DATA/vlsd" \
+    --log-level "$VLSD_LOG_LEVEL" \
+    --rpc-user=vls --rpc-pass=bitcoin \
+    $VLSD_EXTRA_ARGS >> "$DATA/vlsd/console.log" 2>&1 &
+fi
+
+exec gosu clightning lnrod --regtest \
+  --signer "$SIGNER" \
+  --vlsport "$VLS_PORT" \
+  --datadir "$DATA/lnrod" \
+  --lnport 9735 \
+  --rpcport 8801 \
+  --bitcoin "$BITCOIND_RPC_URL" \
+  $LNROD_EXTRA_ARGS
+SCRIPT
+
+# lnrod's default CLTV delta (10) is below the VLS minimum, so that one policy
+# only warns. lnrod's own integration test sets the same filter.
+ENV VLSD_EXTRA_ARGS="--policy-filter=policy-routing-cltv-delta:warn" \
+    VLSD_LOG_LEVEL=info \
+    VLS_PORT=7701 \
+    BITCOIND_RPC_URL=http://polaruser:polarpass@backend1:18443
+
+VOLUME ["/home/clightning"]
+EXPOSE 9735
+ENTRYPOINT ["/entrypoint.sh"]
